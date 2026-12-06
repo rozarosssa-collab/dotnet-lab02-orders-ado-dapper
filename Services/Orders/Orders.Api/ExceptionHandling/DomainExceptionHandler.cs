@@ -5,9 +5,10 @@ using Orders.Domain.Exceptions;
 namespace Orders.Api.ExceptionHandling;
 
 /// <summary>
-/// Єдине місце, де винятки домену стають HTTP-відповідями (ProblemDetails, RFC 9457).
-/// Контролери не містять try/catch. Невідомі винятки не обробляються тут — їх відповідним
-/// 500 без технічних подробиць віддасть стандартний обробник.
+/// Єдине місце, де винятки стають HTTP-відповідями (ProblemDetails, RFC 9457). Контролери
+/// не містять try/catch. Помилки домену віддають своє повідомлення; будь-що інше — це збій
+/// сервера: клієнт отримує загальний текст без технічних подробиць (зокрема без повідомлень
+/// SQL Server), а деталі лишаються в журналі.
 /// </summary>
 public sealed class DomainExceptionHandler : IExceptionHandler
 {
@@ -23,31 +24,32 @@ public sealed class DomainExceptionHandler : IExceptionHandler
 
     public async ValueTask<bool> TryHandleAsync(HttpContext http, Exception exception, CancellationToken ct)
     {
-        if (exception is not DomainException domain)
-            return false;
+        // клієнт сам перервав запит — це не помилка сервера
+        if (exception is OperationCanceledException && http.RequestAborted.IsCancellationRequested)
+            return true;
 
-        var (status, title) = domain switch
+        var (status, title, detail) = exception switch
         {
-            NotFoundException         => (StatusCodes.Status404NotFound, "Resource not found"),
-            BusinessConflictException => (StatusCodes.Status409Conflict, "Business rule conflict"),   // у т. ч. THROW 50003
-            ValidationException       => (StatusCodes.Status400BadRequest, "Validation failed"),
-            _                         => (StatusCodes.Status400BadRequest, "Domain error")
+            NotFoundException e         => (StatusCodes.Status404NotFound, "Resource not found", e.Message),
+            BusinessConflictException e => (StatusCodes.Status409Conflict, "Business rule conflict", e.Message),
+            ValidationException e       => (StatusCodes.Status400BadRequest, "Validation failed", e.Message),
+            _                           => (StatusCodes.Status500InternalServerError, "Internal server error",
+                                            "An unexpected error occurred. Use the traceId when reporting it.")
         };
 
-        _logger.LogInformation("{ExceptionType} -> HTTP {Status}: {Message}",
-            domain.GetType().Name, status, domain.Message);
+        if (status == StatusCodes.Status500InternalServerError)
+            _logger.LogError(exception, "Unhandled exception while processing {Method} {Path}",
+                http.Request.Method, http.Request.Path);
+        else
+            _logger.LogInformation("{ExceptionType} -> HTTP {Status}: {Message}",
+                exception.GetType().Name, status, exception.Message);
 
         http.Response.StatusCode = status;
         return await _problemDetails.TryWriteAsync(new ProblemDetailsContext
         {
             HttpContext = http,
             Exception = exception,
-            ProblemDetails = new ProblemDetails
-            {
-                Status = status,
-                Title = title,
-                Detail = domain.Message
-            }
+            ProblemDetails = new ProblemDetails { Status = status, Title = title, Detail = detail }
         });
     }
 }
